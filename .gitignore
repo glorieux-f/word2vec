@@ -1,2 +1,7 @@
 *.bin
 *.txt
+*.bz2
+*.xlsx
+*.zip
+models/*.csv
+data/*.csv

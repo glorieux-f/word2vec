@@ -17,8 +17,10 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
+#include <ctype.h>
 
 #define MAX_STRING 100
+#define MAX_FILE_NAME 4096
 #define EXP_TABLE_SIZE 1000
 #define MAX_EXP 6
 #define MAX_SENTENCE_LENGTH 1000
@@ -34,10 +36,12 @@ struct vocab_word {
   char *word, *code, codelen;
 };
 
-char train_file[MAX_STRING], output_file[MAX_STRING];
-char save_vocab_file[MAX_STRING], read_vocab_file[MAX_STRING];
+char train_file[MAX_FILE_NAME], output_file[MAX_FILE_NAME];
+char save_vocab_file[MAX_FILE_NAME], read_vocab_file[MAX_FILE_NAME], gramwords_file[MAX_FILE_NAME];
 struct vocab_word *vocab;
 int binary = 0, cbow = 1, debug_mode = 2, window = 5, min_count = 5, num_threads = 12, min_reduce = 1;
+int stop_top = 0, stop_window = 2, dynamic_window = 1;
+unsigned char *gramword_flags = NULL;
 int *vocab_hash;
 long long vocab_max_size = 1000, vocab_size = 0, layer1_size = 100;
 long long train_words = 0, word_count_actual = 0, iter = 5, file_size = 0, classes = 0;
@@ -371,6 +375,114 @@ void InitNet() {
   CreateBinaryTree();
 }
 
+// Normalizes a gramwords-file entry to the token spelling used by the corpus.
+// ASCII/Unicode spaces become '_', and typographic apostrophes become ASCII '.
+static void NormalizeGramWord(char *word, const char *line) {
+  const unsigned char *p = (const unsigned char *)line;
+  int n = 0, pending_space = 0;
+
+  while (*p && isspace(*p)) p++;
+  if (*p == '"') p++;
+
+  while (*p && *p != '\r' && *p != '\n' && *p != ',' && *p != ';') {
+    // ASCII whitespace.
+    if (isspace(*p)) {
+      pending_space = (n > 0);
+      p++;
+      continue;
+    }
+    // U+00A0 NO-BREAK SPACE.
+    if (p[0] == 0xC2 && p[1] == 0xA0) {
+      pending_space = (n > 0);
+      p += 2;
+      continue;
+    }
+    // U+202F NARROW NO-BREAK SPACE.
+    if (p[0] == 0xE2 && p[1] == 0x80 && p[2] == 0xAF) {
+      pending_space = (n > 0);
+      p += 3;
+      continue;
+    }
+    // U+2018 LEFT SINGLE QUOTATION MARK / U+2019 RIGHT SINGLE QUOTATION MARK.
+    if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x98 || p[2] == 0x99)) {
+      if (pending_space && n < MAX_STRING - 1) word[n++] = '_';
+      pending_space = 0;
+      if (n < MAX_STRING - 1) word[n++] = '\'';
+      p += 3;
+      continue;
+    }
+    if (*p == '"' && (p[1] == 0 || p[1] == '\r' || p[1] == '\n')) break;
+    if (pending_space && n < MAX_STRING - 1) word[n++] = '_';
+    pending_space = 0;
+    if (n < MAX_STRING - 1) word[n++] = (char)*p;
+    p++;
+  }
+  word[n] = 0;
+}
+
+// Loads grammatical words after the final vocabulary has been built and sorted.
+// Each non-comment line is normalized like the word2vec input vocabulary:
+// spaces become '_' and typographic apostrophes become ASCII apostrophes.
+void LoadGramWords() {
+  FILE *fin;
+  char line[MAX_FILE_NAME], word[MAX_STRING];
+  long long found = 0, missing = 0, duplicate = 0, index;
+  int first_line = 1;
+
+  if (gramwords_file[0] == 0) return;
+  fin = fopen(gramwords_file, "rb");
+  if (fin == NULL) {
+    printf("ERROR: gramwords file not found: %s\n", gramwords_file);
+    exit(1);
+  }
+  gramword_flags = (unsigned char *)calloc(vocab_size, sizeof(unsigned char));
+  if (gramword_flags == NULL) {
+    printf("Memory allocation failed\n");
+    exit(1);
+  }
+  while (fgets(line, sizeof(line), fin) != NULL) {
+    char *p = line;
+
+    // Accept an UTF-8 BOM on the first line.
+    if (first_line && (unsigned char)p[0] == 0xEF &&
+        (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+    first_line = 0;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == 0 || *p == '#') continue;
+
+    NormalizeGramWord(word, p);
+    if (word[0] == 0 || !strcmp(word, "</s>") || !strcmp(word, "__STOPWORDS")) continue;
+    index = SearchVocab(word);
+    if (index < 0) {
+      missing++;
+      continue;
+    }
+    if (gramword_flags[index]) {
+      duplicate++;
+      continue;
+    }
+    gramword_flags[index] = 1;
+    found++;
+  }
+  fclose(fin);
+  if (debug_mode > 0) {
+    printf("Gramwords in vocabulary: %lld", found);
+    if (missing) printf("; not in vocabulary: %lld", missing);
+    if (duplicate) printf("; duplicates: %lld", duplicate);
+    printf("\n");
+  }
+}
+
+static int IsStopWord(long long word) {
+  if (word <= 0 || word >= vocab_size) return 0;
+  if (gramword_flags != NULL && gramword_flags[word]) return 1;
+  return (stop_top > 0) && (word <= stop_top);
+}
+
+static int SkipPair(long long word, long long last_word, long long distance) {
+  return (distance > stop_window) && (IsStopWord(word) || IsStopWord(last_word));
+}
+
 void *TrainModelThread(void *id) {
   long long a, b, d, cw, word, last_word, sentence_length = 0, sentence_position = 0;
   long long word_count = 0, last_word_count = 0, sen[MAX_SENTENCE_LENGTH + 1];
@@ -431,7 +543,7 @@ void *TrainModelThread(void *id) {
     for (c = 0; c < layer1_size; c++) neu1[c] = 0;
     for (c = 0; c < layer1_size; c++) neu1e[c] = 0;
     next_random = next_random * (unsigned long long)25214903917 + 11;
-    b = next_random % window;
+    b = dynamic_window ? next_random % window : 0;
     if (cbow) {  //train the cbow architecture
       // in -> hidden
       cw = 0;
@@ -441,6 +553,7 @@ void *TrainModelThread(void *id) {
         if (c >= sentence_length) continue;
         last_word = sen[c];
         if (last_word == -1) continue;
+        if (SkipPair(word, last_word, a > window ? a - window : window - a)) continue;
         for (c = 0; c < layer1_size; c++) neu1[c] += syn0[c + last_word * layer1_size];
         cw++;
       }
@@ -489,6 +602,7 @@ void *TrainModelThread(void *id) {
           if (c >= sentence_length) continue;
           last_word = sen[c];
           if (last_word == -1) continue;
+          if (SkipPair(word, last_word, a > window ? a - window : window - a)) continue;
           for (c = 0; c < layer1_size; c++) syn0[c + last_word * layer1_size] += neu1e[c];
         }
       }
@@ -499,6 +613,7 @@ void *TrainModelThread(void *id) {
         if (c >= sentence_length) continue;
         last_word = sen[c];
         if (last_word == -1) continue;
+        if (SkipPair(word, last_word, a > window ? a - window : window - a)) continue;
         l1 = last_word * layer1_size;
         for (c = 0; c < layer1_size; c++) neu1e[c] = 0;
         // HIERARCHICAL SOFTMAX
@@ -563,6 +678,7 @@ void TrainModel() {
   if (read_vocab_file[0] != 0) ReadVocab(); else LearnVocabFromTrainFile();
   if (save_vocab_file[0] != 0) SaveVocab();
   if (output_file[0] == 0) return;
+  LoadGramWords();
   InitNet();
   if (negative > 0) InitUnigramTable();
   start = clock();
@@ -678,6 +794,14 @@ int main(int argc, char **argv) {
     printf("\t\tThe vocabulary will be read from <file>, not constructed from the training data\n");
     printf("\t-cbow <int>\n");
     printf("\t\tUse the continuous bag of words model; default is 1 (use 0 for skip-gram model)\n");
+    printf("\t-gramwords <file>\n");
+    printf("\t\tRestrict words listed in <file> to -stop-window; one token per line, exact matching\n");
+    printf("\t-stop-top <int>\n");
+    printf("\t\tAlso restrict the <int> most frequent words (excluding </s>) to -stop-window; default is 0 (off)\n");
+    printf("\t-stop-window <int>\n");
+    printf("\t\tSet max context distance for -gramwords and -stop-top words; default is 2\n");
+    printf("\t-dynamic-window <0|1>\n");
+    printf("\t\tUse the original randomly shortened context window; default is 1 (0 = fixed full window)\n");
     printf("\nExamples:\n");
     printf("./word2vec -train data.txt -output vec.txt -size 200 -window 5 -sample 1e-4 -negative 5 -hs 0 -binary 0 -cbow 1 -iter 3\n\n");
     return 0;
@@ -685,6 +809,7 @@ int main(int argc, char **argv) {
   output_file[0] = 0;
   save_vocab_file[0] = 0;
   read_vocab_file[0] = 0;
+  gramwords_file[0] = 0;
   if ((i = ArgPos((char *)"-size", argc, argv)) > 0) layer1_size = atoi(argv[i + 1]);
   if ((i = ArgPos((char *)"-train", argc, argv)) > 0) strcpy(train_file, argv[i + 1]);
   if ((i = ArgPos((char *)"-save-vocab", argc, argv)) > 0) strcpy(save_vocab_file, argv[i + 1]);
@@ -703,6 +828,16 @@ int main(int argc, char **argv) {
   if ((i = ArgPos((char *)"-iter", argc, argv)) > 0) iter = atoi(argv[i + 1]);
   if ((i = ArgPos((char *)"-min-count", argc, argv)) > 0) min_count = atoi(argv[i + 1]);
   if ((i = ArgPos((char *)"-classes", argc, argv)) > 0) classes = atoi(argv[i + 1]);
+  if ((i = ArgPos((char *)"-gramwords", argc, argv)) > 0) strcpy(gramwords_file, argv[i + 1]);
+  if ((i = ArgPos((char *)"-stop-top", argc, argv)) > 0) stop_top = atoi(argv[i + 1]);
+  if ((i = ArgPos((char *)"-stop-window", argc, argv)) > 0) stop_window = atoi(argv[i + 1]);
+  if ((i = ArgPos((char *)"-dynamic-window", argc, argv)) > 0) dynamic_window = atoi(argv[i + 1]);
+  if (stop_top < 0) stop_top = 0;
+  if (stop_window < 0) stop_window = 0;
+  if ((dynamic_window != 0) && (dynamic_window != 1)) {
+    printf("ERROR: -dynamic-window must be 0 or 1\n");
+    return 1;
+  }
   vocab = (struct vocab_word *)calloc(vocab_max_size, sizeof(struct vocab_word));
   vocab_hash = (int *)calloc(vocab_hash_size, sizeof(int));
   expTable = (real *)malloc((EXP_TABLE_SIZE + 1) * sizeof(real));
