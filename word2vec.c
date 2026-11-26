@@ -42,6 +42,7 @@ struct vocab_word *vocab;
 int binary = 0, cbow = 1, debug_mode = 2, window = 5, min_count = 5, num_threads = 12, min_reduce = 1;
 int stop_top = 0, stop_window = 2, dynamic_window = 1;
 unsigned char *gramword_flags = NULL;
+static real *pair_keep = NULL;
 int *vocab_hash;
 long long vocab_max_size = 1000, vocab_size = 0, layer1_size = 100;
 long long train_words = 0, word_count_actual = 0, iter = 5, file_size = 0, classes = 0;
@@ -479,14 +480,47 @@ static int IsStopWord(long long word) {
   return (stop_top > 0) && (word <= stop_top);
 }
 
-static int SkipPair(long long word, long long last_word, long long distance) {
-  return (distance > stop_window) && (IsStopWord(word) || IsStopWord(last_word));
+// With grammatical filtering enabled, sample pairs instead of deleting tokens.
+// Compute retention probabilities once, after the vocabulary has been sorted.
+static void InitPairSampling() {
+  if (sample <= 0 || (gramword_flags == NULL && stop_top == 0)) return;
+  pair_keep = (real *)malloc(vocab_size * sizeof(real));
+  if (pair_keep == NULL) {
+    printf("Memory allocation failed\n");
+    exit(1);
+  }
+  const double threshold = (double)sample * train_words;
+  for (long long i = 0; i < vocab_size; i++) {
+    if (vocab[i].cn <= 0) {
+      pair_keep[i] = 1;
+      continue;
+    }
+    double ratio = threshold / vocab[i].cn;
+    double keep = sqrt(ratio) + ratio;
+    pair_keep[i] = keep < 1 ? (real)keep : 1;
+  }
+  if (debug_mode > 0)
+    printf("Pair subsampling beyond distance %d (sample=%g)\n", stop_window, sample);
+}
+
+// Local pairs are protected. Distant grammatical pairs are always excluded.
+// Other distant pairs use the smaller of their two retention probabilities.
+static int SkipPair(long long word, long long last_word, long long distance,
+                    unsigned long long *next_random) {
+  if (distance <= stop_window) return 0;
+  if (IsStopWord(word) || IsStopWord(last_word)) return 1;
+  if (pair_keep == NULL) return 0;
+  real keep = pair_keep[word] < pair_keep[last_word] ? pair_keep[word] : pair_keep[last_word];
+  if (keep >= 1) return 0;
+  *next_random = *next_random * (unsigned long long)25214903917 + 11;
+  return keep < (*next_random >> 32) / 4294967296.0;
 }
 
 void *TrainModelThread(void *id) {
   long long a, b, d, cw, word, last_word, sentence_length = 0, sentence_position = 0;
   long long word_count = 0, last_word_count = 0, sen[MAX_SENTENCE_LENGTH + 1];
   long long l1, l2, c, target, label, local_iter = iter;
+  long long context[MAX_SENTENCE_LENGTH]; // Accepted CBOW context, reused for backpropagation
   unsigned long long next_random = (long long)id;
   char eof = 0;
   real f, g;
@@ -516,8 +550,8 @@ void *TrainModelThread(void *id) {
         if (word == -1) continue;
         word_count++;
         if (word == 0) break;
-        // The subsampling randomly discards frequent words while keeping the ranking same
-        if (sample > 0) {
+        // Ordinary subsampling only when pair subsampling is disabled.
+        if (sample > 0 && pair_keep == NULL) {
           real ran = (sqrt(vocab[word].cn / (sample * train_words)) + 1) * (sample * train_words) / vocab[word].cn;
           next_random = next_random * (unsigned long long)25214903917 + 11;
           if (ran < (next_random & 0xFFFF) / (real)65536) continue;
@@ -553,9 +587,9 @@ void *TrainModelThread(void *id) {
         if (c >= sentence_length) continue;
         last_word = sen[c];
         if (last_word == -1) continue;
-        if (SkipPair(word, last_word, a > window ? a - window : window - a)) continue;
+        if (SkipPair(word, last_word, a > window ? a - window : window - a, &next_random)) continue;
         for (c = 0; c < layer1_size; c++) neu1[c] += syn0[c + last_word * layer1_size];
-        cw++;
+        context[cw++] = last_word;
       }
       if (cw) {
         for (c = 0; c < layer1_size; c++) neu1[c] /= cw;
@@ -595,14 +629,9 @@ void *TrainModelThread(void *id) {
           for (c = 0; c < layer1_size; c++) neu1e[c] += g * syn1neg[c + l2];
           for (c = 0; c < layer1_size; c++) syn1neg[c + l2] += g * neu1[c];
         }
-        // hidden -> in
-        for (a = b; a < window * 2 + 1 - b; a++) if (a != window) {
-          c = sentence_position - window + a;
-          if (c < 0) continue;
-          if (c >= sentence_length) continue;
-          last_word = sen[c];
-          if (last_word == -1) continue;
-          if (SkipPair(word, last_word, a > window ? a - window : window - a)) continue;
+        // hidden -> in: use exactly the context selected in the forward pass.
+        for (a = 0; a < cw; a++) {
+          last_word = context[a];
           for (c = 0; c < layer1_size; c++) syn0[c + last_word * layer1_size] += neu1e[c];
         }
       }
@@ -613,7 +642,7 @@ void *TrainModelThread(void *id) {
         if (c >= sentence_length) continue;
         last_word = sen[c];
         if (last_word == -1) continue;
-        if (SkipPair(word, last_word, a > window ? a - window : window - a)) continue;
+        if (SkipPair(word, last_word, a > window ? a - window : window - a, &next_random)) continue;
         l1 = last_word * layer1_size;
         for (c = 0; c < layer1_size; c++) neu1e[c] = 0;
         // HIERARCHICAL SOFTMAX
@@ -679,11 +708,14 @@ void TrainModel() {
   if (save_vocab_file[0] != 0) SaveVocab();
   if (output_file[0] == 0) return;
   LoadGramWords();
+  InitPairSampling();
   InitNet();
   if (negative > 0) InitUnigramTable();
   start = clock();
   for (a = 0; a < num_threads; a++) pthread_create(&pt[a], NULL, TrainModelThread, (void *)a);
   for (a = 0; a < num_threads; a++) pthread_join(pt[a], NULL);
+  free(pair_keep);
+  pair_keep = NULL;
   fo = fopen(output_file, "wb");
   if (classes == 0) {
     // Save the word vectors
@@ -769,7 +801,8 @@ int main(int argc, char **argv) {
     printf("\t\tSet max skip length between words; default is 5\n");
     printf("\t-sample <float>\n");
     printf("\t\tSet threshold for occurrence of words. Those that appear with higher frequency in the training data\n");
-    printf("\t\twill be randomly down-sampled; default is 1e-3, useful range is (0, 1e-5)\n");
+    printf("\t\twill be randomly down-sampled; default is 1e-3 (0 = off)\n");
+    printf("\t\tWith -gramwords or -stop-top, subsample only non-grammatical pairs beyond -stop-window\n");
     printf("\t-hs <int>\n");
     printf("\t\tUse Hierarchical Softmax; default is 0 (not used)\n");
     printf("\t-negative <int>\n");
